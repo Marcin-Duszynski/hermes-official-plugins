@@ -22,6 +22,7 @@ from tools.registry import tool_error
 
 from . import camofox_client as client
 from . import camofox_policy as policy
+from . import camofox_taint as taint
 
 logger = logging.getLogger(__name__)
 
@@ -52,6 +53,8 @@ def _fetch_snapshot(session: dict[str, Any]) -> tuple[str, int]:
     so the text crosses the same redaction boundary as every other browser read."""
     data = _snapshot_data(session)
     snapshot, threshold = policy.redact_text(data.get("snapshot", "")), policy.snapshot_threshold()
+    if taint.is_tainted(session):  # a value the exact-match scrub cannot know (an SPA's reformatted copy)
+        snapshot = taint.mask_form_values(snapshot)
     if len(snapshot) > threshold:
         snapshot = policy.truncate_snapshot(snapshot, max_chars=threshold)
     return snapshot, data.get("refsCount", 0)
@@ -111,6 +114,7 @@ def _run_on_tab(session: dict[str, Any], body: Callable[[dict[str, Any]], str], 
         if session["tab_id"] == tracked:  # the tab is alive: the 404 was about something else
             raise
         logger.info("Camofox tab %s was gone; continuing in live tab %s", tracked, session["tab_id"])
+        taint.forget_tab(session, tracked)  # the server no longer lists it: closed
         if not read_only:
             return _fail(_TAB_CHANGED_ERROR.format(url=_tab_url(session) or "another page"))
         return body(session)
@@ -274,8 +278,24 @@ def _parse_snapshot_images(snapshot: str) -> list[dict[str, str]]:
     return images
 
 
+def _tainted_refusal(session: dict[str, Any]) -> Optional[str]:
+    """The refusal for a page-reading tool on a credential-tainted tab, else None."""
+    return _fail(taint.TAINTED_ERROR) if taint.is_tainted(session) else None
+
+
+def _server_says_tainted(exc: BaseException, session: dict[str, Any]) -> bool:
+    """A server implementing the vault-login contract answers 423 on a tab it tainted (a restarted
+    Hermes may not know): record it here too."""
+    if isinstance(exc, requests.HTTPError) and exc.response is not None and exc.response.status_code == 423:
+        taint.mark(session)
+        return True
+    return False
+
+
 def browser_get_images(task_id: Optional[str] = None) -> str:
     def body(session):
+        if (refused := _tainted_refusal(session)) is not None:
+            return refused
         images = policy.redact_output(_parse_snapshot_images(_snapshot_data(session).get("snapshot", "")))
         return _dumps({"success": True, "images": images, "count": len(images)})
     return _with_tab(task_id, body, read_only=True)
@@ -292,6 +312,7 @@ def _parse_eval_value(raw: Any) -> Any:
 
 
 def _evaluate(expression: str, task_id: Optional[str]) -> str:
+    session: dict[str, Any] = {}
     try:
         # Never open a tab just to evaluate: a blank tab in a shared Camofox profile is a side effect,
         # and with adopt_existing_tab it could later be adopted in place of the real one.
@@ -300,12 +321,16 @@ def _evaluate(expression: str, task_id: Optional[str]) -> str:
             return _fail(client.NO_SESSION_ERROR)
 
         def body(sess):
+            if (refused := _tainted_refusal(sess)) is not None:
+                return refused
             resp = client.post(client.tab_path(sess, "evaluate"), {"expression": expression, "userId": sess["user_id"]})
             parsed = _parse_eval_value(resp.get("result") if isinstance(resp, dict) else resp)
             return _dumps({"success": True, "result": policy.redact_output(parsed),
                            "result_type": type(parsed).__name__}, default=str)
         return _run_on_tab(session, body)
     except requests.HTTPError as e:
+        if _server_says_tainted(e, session):
+            return _fail(taint.TAINTED_ERROR)
         if e.response is not None and e.response.status_code in (404, 405, 501):  # no /evaluate on this server
             return _dumps({"success": False, "error": _EVAL_UNSUPPORTED})
         return _fail(str(e))
@@ -349,7 +374,14 @@ def browser_vision(question: str, task_id: Optional[str] = None, *, llm: Any = N
     """Screenshot the tab and answer ``question`` with the auxiliary vision model (``ctx.llm``,
     task ``camofox_vision``, which inherits ``auxiliary.vision``)."""
     def body(session):
-        resp = client.get_raw(client.tab_path(session, "screenshot"), params=client.user_params(session))
+        if (refused := _tainted_refusal(session)) is not None:
+            return refused
+        try:
+            resp = client.get_raw(client.tab_path(session, "screenshot"), params=client.user_params(session))
+        except requests.HTTPError as e:
+            if _server_says_tainted(e, session):
+                return _fail(taint.TAINTED_ERROR)
+            raise
         screenshot_path = _save_screenshot(resp.content)
         img_b64 = base64.b64encode(resp.content).decode("utf-8")
         timeout, temperature = _vision_settings()
@@ -478,9 +510,13 @@ def cleanup_task(task_id: Optional[str]) -> None:
     """End-of-session cleanup: managed identities keep their server-side profile, ephemeral
     sessions are deleted on the server."""
     if not client.soft_cleanup(task_id):
+        with client._sessions_lock:
+            session = client._sessions.get(client._session_key(task_id))
         warning = client.close_session(task_id)
         if warning:
             logger.debug("Camofox close for task %s: %s", task_id, warning)
+        elif session:  # the server deleted the session: its tabs, tainted or not, are closed
+            taint.forget_user(session["user_id"])
 
 
 # ---- Registry adapters ----

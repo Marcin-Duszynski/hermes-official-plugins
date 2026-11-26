@@ -1,0 +1,100 @@
+# Example config.yaml for a dedicated `vault-login` Hermes profile (config only; nothing here creates it).
+#
+# Purpose: the one profile allowed to fill saved logins. It drives the login browser (the
+# camofox-login service: a separate OS user on this server, 127.0.0.1:9390, see
+# deploy/camofox-login/README.md) and browser_vault, and nothing else: no shell, no code, no files,
+# no subagents, no desktop control, no cron, no MCP, no skills, no memory. Every other profile keeps
+# the vault off.
+#
+# The browser endpoint and its key are not config.yaml settings: the Camofox plugin reads them from
+# the profile's .env. See vault-login-profile.env.example next to this file:
+#   CAMOFOX_URL=http://127.0.0.1:9390
+#   CAMOFOX_API_KEY=<contents of ~/.config/camofox-login/access-key>
+#
+# To use it (owner, after deploy/camofox-login/install.sh; not done here):
+#   hermes profile create vault-login
+#   copy this file to that profile's config.yaml (`hermes profile show vault-login` for the path)
+#   write that profile's .env as in vault-login-profile.env.example
+#   unlock Bitwarden only from an interactive TUI or a gateway prompt in that process
+#
+# Requires: Hermes with agent.disabled_tools and the FillMode seam; the Camofox plugin with
+# browser.camofox.strict_vault (third_party/camofox-plugin); the camofox-login service (it
+# implements docs/vault-login-endpoint.md; without it strict mode refuses every fill instead of
+# falling back to page scripts).
+
+# The schema version this file was written for. Keep it when copying the file over a profile's
+# config.yaml: a config without it reads as pre-split, and the one-time "Camofox left core" conversion
+# then turns core's `browser` toolset off, which takes browser_vault with it.
+_config_version: 54
+
+plugins:
+  enabled: [camofox]
+
+# The CLI/TUI tool selection: the Camofox browser tools and the core `browser` toolset (which holds
+# browser_vault). `no_mcp` keeps every MCP server off even if one is configured later.
+platform_toolsets:
+  cli: [camofox, browser, no_mcp]
+
+agent:
+  # Whole toolsets removed on every surface this profile runs (CLI, TUI, any gateway platform),
+  # delegated children included. Subtracted after the selection above, so nothing re-adds them.
+  disabled_toolsets:
+    - terminal
+    - code_execution
+    - file
+    - delegation
+    - computer_use
+    - cronjob
+    - skills
+    - memory
+    - session_search
+    - web
+    - search
+    - vision
+    - video
+    - image_gen
+    - video_gen
+    - tts
+    - todo
+    - kanban
+    - connections
+  # Single tools removed from the two toolsets kept above:
+  #   browser_exec / browser_cdp / browser_dialog: Python and raw CDP against a browser (code by
+  #     another name); browser_dialog has nothing to act on without CDP.
+  #   browser_console: page scripts (could read a field's value).
+  #   browser_vision / browser_get_images: screenshots and page images of a logged-in page.
+  #   browser_import_cookies: session injection is not this profile's job.
+  disabled_tools:
+    - browser_exec
+    - browser_cdp
+    - browser_dialog
+    - browser_console
+    - browser_vision
+    - browser_get_images
+    - browser_import_cookies
+
+# No MCP server definitions in this profile.
+mcp_servers: {}
+
+memory:
+  memory_enabled: false
+  user_profile_enabled: false
+
+skills:
+  project_discovery: false
+  auto_load: []
+
+browser:
+  camofox:
+    # Secrets go only through the server's atomic POST /tabs/:id/vault-login; never /evaluate.
+    strict_vault: true
+    # Keep the default: credentials only over loopback or HTTPS.
+    allow_insecure_transport: false
+
+vault:
+  # The saved logins this profile may fill come from Bitwarden; the CLI stays as-is (`bw login` once,
+  # unlock per session through the masked prompt). 1Password is off here.
+  bitwarden:
+    enabled: true
+  onepassword:
+    enabled: false

@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 
 from . import camofox_client as client
+from . import camofox_taint as taint
 
 _SERVER_HELP = ("Server setup: https://github.com/jo-inc/camofox-browser  "
                 "(native: npm install && npm start; Docker: docker run -p 9377:9377 -e CAMOFOX_PORT=9377 "
@@ -73,6 +74,8 @@ def cmd_setup(url: str | None) -> int:
 def cmd_identity(job: str) -> int:
     key = job.strip() if job.strip().startswith("cron:") else f"cron:{job.strip()}"
     result = client.forget_agent_identity(key)
+    if result["session_closed"]:
+        taint.forget_user(result["user_id"])
     print(f"Agent:    {result['agent_key']}")
     print(f"Identity: {result['user_id']}")
     print(f"Server session closed: {'yes' if result['session_closed'] else 'no (server unreachable)'}")

@@ -55,11 +55,16 @@ def _isolated_home(tmp_path, monkeypatch):
     for var in _CAMOFOX_ENV:
         monkeypatch.delenv(var, raising=False)
     from camofox_plugin import camofox_client as client
+    from camofox_plugin import camofox_taint as taint
     client._sessions.clear()
     client._vnc_url_by_camofox_url.clear()
+    client._capabilities_by_url.clear()
+    taint._reset_for_tests()
     yield home
     client._sessions.clear()
     client._vnc_url_by_camofox_url.clear()
+    client._capabilities_by_url.clear()
+    taint._reset_for_tests()
 
 
 @pytest.fixture(autouse=True)
@@ -93,7 +98,12 @@ class FakeCamofox:
         self.health = {"ok": True}
         self.overrides: dict[tuple[str, str], tuple[int, dict]] = {}  # (method, path) -> (status, body)
         self.evaluate_result = "Example Domain"
+        self.evaluate_fn = None  # expression -> result, when a test needs per-script answers
         self.navigate_title: str | None = None
+        # docs/vault-login-endpoint.md: the reply to POST /tabs/:id/vault-login, and the tabs the
+        # server itself treats as credential-tainted (evaluate/screenshot answer 423 there).
+        self.vault_login_reply: tuple[int, dict] = (200, {"ok": True, "url": "https://example.com/home"})
+        self.server_tainted: set[str] = set()
         self._next = 0
         fake = self
 
@@ -145,7 +155,8 @@ class FakeCamofox:
         if method == "GET" and path == "/tabs":
             user = query.get("userId", [""])[0]
             return 200, {"running": True, "tabs": [
-                {"tabId": tid, "targetId": tid, "listItemId": t["listItemId"], "url": t["url"], "title": t["title"]}
+                {"tabId": tid, "targetId": tid, "listItemId": t["listItemId"], "url": t["url"], "title": t["title"],
+                 **({"vaultTainted": True} if tid in self.server_tainted else {})}
                 for tid, t in self.tabs.items() if t["userId"] == user]}
         if method == "POST" and path == "/tabs":
             self._next += 1
@@ -172,10 +183,18 @@ class FakeCamofox:
                 return 200, reply
             if action == "snapshot":
                 return 200, {"url": tab["url"], "snapshot": self.snapshot, "refsCount": self.snapshot.count("[e")}
+            if action in ("screenshot", "evaluate") and tid in self.server_tainted:
+                return 423, {"ok": False, "error": "credential_tainted"}
             if action == "screenshot":
                 return 200, b"\x89PNG\r\n\x1a\nfake"
             if action == "evaluate":
-                return 200, {"ok": True, "result": self.evaluate_result}
+                result = self.evaluate_fn(body.get("expression", "")) if self.evaluate_fn else self.evaluate_result
+                return 200, {"ok": True, "result": result}
+            if action == "vault-login":
+                status, reply = self.vault_login_reply
+                if status == 200 and reply.get("ok"):
+                    self.server_tainted.add(tid)
+                return status, reply
             return 200, {"ok": True, "url": tab["url"]}
         return 404, {"error": "not found"}
 

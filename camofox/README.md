@@ -206,6 +206,7 @@ ephemeral identity they last only while the same Camofox session lives.
 | `browser.snapshot_threshold` | `15000` | Snapshots longer than this are cut at a line boundary; the full tree is saved under `cache/web` and the cut says how to page it with `read_file`. |
 | `browser.restrict_evaluate` | `false` | Refuse `browser_console(expression=...)` that names sensitive primitives (cookies, storage, network calls). `browser.allow_unsafe_evaluate: true` overrides it. |
 | `browser.camofox.allow_insecure_transport` | `false` | Let `browser_vault` send a password over plain HTTP to a non-loopback `CAMOFOX_URL`. Only `true` (a YAML boolean) enables it. |
+| `browser.camofox.strict_vault` | `false` | Send a vault secret only through the server's atomic `POST /tabs/:id/vault-login` ([contract](docs/vault-login-endpoint.md)). Without that endpoint `browser_vault` refuses to fill; it never falls back to `/evaluate`. |
 | `browser.camofox.cookies_dir` | `~/.camofox/cookies` | Where `browser_import_cookies` reads cookie files. |
 | `browser.camofox.durable_agent_identity` | `false` | Give each scheduled agent (cron job) a Camofox profile of its own, derived from the job id. Off by default: see "Scheduled agents keep their own identity". |
 | `auxiliary.camofox_vision.*` | inherits `auxiliary.vision` | Model used by `browser_vision`. |
@@ -235,6 +236,19 @@ plugin seam yet. Each is imported at its point of use:
 Vault fill (`browser_vault`) fills login forms on Camofox tabs via `/tabs/<id>/evaluate` using exact-origin checks. It only fills tabs previously opened by `browser_navigate` and, by default, only sends credentials over HTTPS or loopback HTTP.
 
 To allow plain HTTP to other hosts (e.g., over a container network), set `browser.camofox.allow_insecure_transport: true` in `config.yaml`. The password then crosses that network unencrypted.
+
+When the server advertises `vault-login` in `GET /health` (`"capabilities": ["vault-login"]`), the vault
+uses `POST /tabs/<id>/vault-login` instead: the server checks the origin, fills, verifies and submits in
+one step, and the password never travels inside page JavaScript. With
+`browser.camofox.strict_vault: true` that is the only way a secret is written: a server without the
+endpoint gets a refusal, and a secret `/evaluate` is refused outright. The service side is specified in
+[`docs/vault-login-endpoint.md`](docs/vault-login-endpoint.md).
+
+A tab the vault wrote a secret into is **credential-tainted** until it is closed (navigating inside it
+does not clear it): `browser_console` (page scripts), `browser_vision` (screenshots) and
+`browser_get_images` are refused on it, and every snapshot replaces form-control values with
+`«masked»`. A server that implements the contract enforces the same on its side and reports the taint
+(HTTP 423, `vaultTainted` in `GET /tabs`), so a restarted Hermes keeps refusing too.
 
 Values filled by the vault appear as `«redacted-vault-secret»` in `browser_snapshot`. On older cores, use `browser_type` instead. Note that plain credentials typed manually or via `browser_type` are not masked and will appear in snapshots.
 

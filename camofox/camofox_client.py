@@ -16,6 +16,7 @@ from __future__ import annotations
 import ipaddress
 import logging
 import threading
+import time
 import uuid
 from pathlib import Path
 from typing import Any, Optional
@@ -232,6 +233,32 @@ def check_camofox_available() -> bool:
             return resp.status_code == 200
     except Exception:
         return False
+
+
+# Capabilities a server advertises in ``/health`` (``docs/vault-login-endpoint.md``), per server URL,
+# re-read at most once a minute so a server upgrade is picked up without a restart.
+_CAPABILITIES_TTL_S = 60.0
+_capabilities_by_url: dict[str, tuple[float, frozenset[str]]] = {}
+
+
+def server_capabilities(*, refresh: bool = False) -> frozenset[str]:
+    """``/health``'s ``capabilities`` for the configured server; empty when it lists none or is down."""
+    url = get_camofox_url()
+    if not url:
+        return frozenset()
+    cached = _capabilities_by_url.get(url)
+    if cached is not None and not refresh and time.monotonic() - cached[0] < _CAPABILITIES_TTL_S:
+        return cached[1]
+    caps: frozenset[str] = frozenset()
+    try:
+        with requests.get(f"{url}/health", headers=_auth_headers(), timeout=5, allow_redirects=False) as resp:
+            body = resp.json() if resp.status_code == 200 else {}
+        listed = body.get("capabilities") if isinstance(body, dict) else None
+        caps = frozenset(c for c in listed if isinstance(c, str)) if isinstance(listed, list) else frozenset()
+    except Exception as exc:  # health: allow BLE001 -- a failed probe means "no capabilities": strict mode refuses
+        logger.debug("Camofox capability probe failed: %s", exc)
+    _capabilities_by_url[url] = (time.monotonic(), caps)
+    return caps
 
 
 def get_vnc_url() -> Optional[str]:
