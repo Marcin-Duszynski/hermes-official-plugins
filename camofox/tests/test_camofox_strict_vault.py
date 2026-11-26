@@ -229,3 +229,73 @@ def test_strict_browser_vault_refuses_without_the_endpoint(camofox, vault, write
     out = json.loads(browser_vault_fill(vault.id, task_id="t1"))
     assert out["error_type"] == "strict_fill_unavailable"
     assert _secret_requests(camofox) == [] and camofox.calls("POST", "/vault-login") == []
+
+
+# ---- a credential-tainted tab: retries and origin checks without page scripts ----
+
+def _advertise_all(camofox):
+    camofox.health = {"ok": True, "capabilities": ["vault-login", "vault-inspect"]}
+    camofox.inspect_controls = CONTROLS
+
+
+def test_page_url_comes_from_the_tab_list(camofox, backend):
+    _navigate()
+    assert backend.page_url("t1") == "https://example.com/login"
+    assert backend.page_url("other-task") is None
+    assert camofox.calls("POST", "/evaluate") == []
+
+
+def test_inspection_runs_server_side_only_when_advertised(camofox, backend):
+    _navigate()
+    assert backend.inspect_controls("t1", "ab12") is None  # not advertised: the vault sends its script
+    _advertise_all(camofox)
+    from camofox_plugin import camofox_client as client
+    client._capabilities_by_url.clear()
+    assert backend.inspect_controls("t1", "ab12") == CONTROLS
+    [call] = camofox.calls("POST", "/vault-inspect")
+    assert call["body"]["nonce"] == "ab12"
+
+
+def test_browser_vault_retries_on_a_tainted_tab(camofox, vault):
+    """The live bug: after one fill the tab refuses /evaluate (423) and the next fill said "Could not
+    determine the current page origin". A retry now reads the URL from the server and inspects there."""
+    from tools.browser_vault_tool import browser_vault_fill
+
+    _advertise_all(camofox)
+    assert json.loads(browser_vault_fill(vault.id, task_id="t1"))["success"] is True
+    assert camofox.server_tainted  # the service tainted the tab
+    raw = browser_vault_fill(vault.id, task_id="t1")
+    out = json.loads(raw)
+    assert out["success"] is True and out["submitted"] is True and SECRET not in raw, out
+    assert len(camofox.calls("POST", "/vault-login")) == 2
+
+
+def test_browser_vault_on_a_tainted_tab_still_refuses_another_site(camofox, vault, tmp_path):
+    from unittest.mock import patch
+
+    from agent.vault_store import VaultStore
+    from tools.browser_vault_tool import browser_vault_fill
+
+    _advertise_all(camofox)
+    assert json.loads(browser_vault_fill(vault.id, task_id="t1"))["success"] is True
+    store = VaultStore(base_dir=tmp_path / "other-vault")
+    other = store.add_item(kind="login", label="Other", origin="https://other.example",
+                           secret={"identifier_type": "email", "identifier": "x@other.example", "password": SECRET})
+    with patch("agent.vault_store.get_vault_store", return_value=store):
+        out = json.loads(browser_vault_fill(other.id, task_id="t1"))
+    assert out["error_type"] == "origin_mismatch", out
+    assert len(camofox.calls("POST", "/vault-login")) == 1
+
+
+def test_the_login_service_runs_hermes_own_inspection_verbatim():
+    """camofox-login's vault-inspect runs a copy of Hermes's inspection script: the copies must not drift,
+    or the controls it reports (and stamps) would not be the ones Hermes classifies."""
+    from pathlib import Path
+
+    from agent.vault_login_classifier import _LOGIN_CONTROL_INSPECTION_JS_TEMPLATE
+
+    template = (Path(__file__).resolve().parents[2] / "camofox-login-service/overlay/plugins/vault-login/"
+                "inspection.js.tpl")
+    if not template.is_file():
+        pytest.skip("the camofox-login service overlay is not beside this plugin (a plugin-only checkout)")
+    assert template.read_text(encoding="utf-8") == _LOGIN_CONTROL_INSPECTION_JS_TEMPLATE

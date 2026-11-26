@@ -104,6 +104,7 @@ class FakeCamofox:
         # server itself treats as credential-tainted (evaluate/screenshot answer 423 there).
         self.vault_login_reply: tuple[int, dict] = (200, {"ok": True, "url": "https://example.com/home"})
         self.server_tainted: set[str] = set()
+        self.inspect_controls: list | None = None  # what POST /tabs/:id/vault-inspect reports
         self._next = 0
         fake = self
 
@@ -190,6 +191,8 @@ class FakeCamofox:
             if action == "evaluate":
                 result = self.evaluate_fn(body.get("expression", "")) if self.evaluate_fn else self.evaluate_result
                 return 200, {"ok": True, "result": result}
+            if action == "vault-inspect":  # server-side inspection: allowed on a tainted tab, never values
+                return 200, {"ok": True, "controls": self.inspect_controls or []}
             if action == "vault-login":
                 status, reply = self.vault_login_reply
                 if status == 200 and reply.get("ok"):

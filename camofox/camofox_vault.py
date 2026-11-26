@@ -48,6 +48,9 @@ def secret_transport_ok(url: str) -> bool:
 
 
 VAULT_LOGIN_CAPABILITY = "vault-login"
+# The server runs the vault's control inspection itself (no page script): needed on a credential-tainted
+# tab, which refuses /evaluate, for a retry or an enter_code after the first fill.
+VAULT_INSPECT_CAPABILITY = "vault-inspect"
 # The contract's fixed error codes; anything else the server says is reported as "failed".
 _SERVER_CODES = frozenset({"tab_not_found", "origin_mismatch", "busy", "field_not_found", "value_rejected",
                            "bad_request", "credential_tainted"})
@@ -76,6 +79,30 @@ def make_page_backend():
         def has_page(self, task_id: str) -> bool:
             session = _tracked_session(task_id)
             return bool(client.get_camofox_url() and session and session.get("tab_id"))
+
+        def page_url(self, task_id: str) -> Optional[str]:
+            """The tab's URL from ``GET /tabs`` (the browser's own record; no page script)."""
+            session = _tracked_session(task_id)
+            if not session or not session.get("tab_id"):
+                return None
+            tabs = client.get("/tabs", params=client.user_params(session), timeout=10).get("tabs", [])
+            for tab in tabs if isinstance(tabs, list) else []:
+                if isinstance(tab, dict) and tab.get("tabId") == session["tab_id"]:
+                    url = tab.get("url")
+                    return url if isinstance(url, str) and url else None
+            return None
+
+        def inspect_controls(self, task_id: str, nonce: str) -> Optional[list]:
+            if VAULT_INSPECT_CAPABILITY not in client.server_capabilities():
+                return None
+            session = _tracked_session(task_id)
+            if not session or not session.get("tab_id"):
+                raise RuntimeError(client.NO_SESSION_ERROR)
+            resp = client.post(client.tab_path(session, "vault-inspect"), {"userId": session["user_id"], "nonce": nonce})
+            controls = resp.get("controls") if isinstance(resp, dict) else None
+            if not isinstance(resp, dict) or resp.get("ok") is not True or not isinstance(controls, list):
+                raise RuntimeError("vault-inspect failed")
+            return controls
 
         def fill_mode(self, task_id: str) -> FillMode:
             if VAULT_LOGIN_CAPABILITY in client.server_capabilities():

@@ -12,10 +12,11 @@ afterwards nothing the agent can call on that tab (page scripts, screenshots, DO
 `GET /health` adds a `capabilities` array:
 
 ```json
-{"ok": true, "capabilities": ["vault-login"]}
+{"ok": true, "capabilities": ["vault-login", "vault-inspect"]}
 ```
 
-`vault-login` means both the endpoint below and the taint rules in section 3. Hermes re-reads
+`vault-login` means both the endpoint below and the taint rules in section 3; `vault-inspect` the
+server-side inspection in section 2b. Hermes re-reads
 `/health` at most once a minute. Without the capability, a Hermes profile with
 `browser.camofox.strict_vault: true` refuses to fill at all; it never falls back to `/evaluate`.
 
@@ -80,6 +81,20 @@ Rules for every path:
 | `value_rejected` | 422 | a control did not keep the value written |
 | `bad_request` | 400 | malformed body |
 
+## 2b. `POST /tabs/:tabId/vault-inspect`
+
+A tainted tab refuses page scripts, yet a retry after a failed login (or a one-time-code page after the
+submit) needs the form inspected again. Request `{"userId": "...", "nonce": "<8-32 lowercase hex>"}`;
+anything else is `400 bad_request`. The service runs Hermes's own control inspection
+(`agent/vault_login_classifier.py` `_LOGIN_CONTROL_INSPECTION_JS_TEMPLATE`, copied verbatim; a Hermes test
+keeps the copies equal) with that nonce and answers `{"ok": true, "controls": [...]}`: type, name/id,
+label text, autocomplete, form index and max length per control, the controls stamped
+`data-hermes-vault-slot-<nonce>`. It never returns a value. Allowed on tainted tabs.
+
+Hermes reads the page origin for its exact-origin check from `GET /tabs` (the tab's `url`, the browser's
+own record), not from a page script, so the check also answers on a tainted tab; `vault-login` re-checks
+the origin before writing.
+
 ## 3. Credential-tainted tabs
 
 From step 3 above until the tab is closed (`DELETE /tabs/:id`, `DELETE /sessions/:userId`, or a
@@ -88,7 +103,7 @@ can keep the password in memory after the submit. On a tainted tab:
 
 - Default deny: only navigation and input routes pass (`navigate`, `click`, `type`, `press`, `scroll`,
   `back`, `forward`, `refresh`, `wait`, `select`, `activate`, `viewport`, `mouse-wheel`, `drag`,
-  `vault-login`, `GET snapshot`, `GET links`, `GET stats`, `DELETE` the tab). Everything else under
+  `vault-login`, `vault-inspect`, `GET snapshot`, `GET links`, `GET stats`, `DELETE` the tab). Everything else under
   `/tabs/:id/`, `evaluate` and `screenshot` included (also `ax`, `actionables`, `extract`,
   `init-script`, `images`, `downloads`, ...), answers `423 {"ok": false, "error": "credential_tainted"}`.
 - `GET /tabs/:id/snapshot` (and the legacy `GET /snapshot?targetId=`) still works, but every form
